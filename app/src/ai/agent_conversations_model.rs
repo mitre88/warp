@@ -871,12 +871,48 @@ pub enum AgentConversationsModelEvent {
     NewTasksReceived,
     /// Existing task data may have been updated (e.g., state changes).
     TasksUpdated,
-    /// Conversation status data was updated
-    ConversationUpdated,
+    /// Conversation status data was updated.
+    ///
+    /// `conversation_id` and `kind` are not yet read by any non-test subscriber; they are
+    /// part of the new event payload that downstream views (e.g. `AgentManagementView`) will
+    /// consume in a follow-up change.
+    #[allow(dead_code)]
+    ConversationUpdated {
+        conversation_id: AIConversationId,
+        kind: ConversationUpdateKind,
+    },
     /// Conversation artifacts were updated (plans, PRs, etc.)
     ConversationArtifactsUpdated { conversation_id: AIConversationId },
     /// A task was manually opened from the management page.
     TaskManuallyOpened,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversationUpdateKind {
+    /// The conversation was re-loaded into a terminal view; the underlying
+    /// `ConversationStatus` did not change.
+    Restored,
+    /// The conversation's status was set (possibly to the same value).
+    /// Carries the previous and new `StatusFilter` bucket so subscribers can
+    /// detect filter-membership crossings cheaply.
+    StatusSet {
+        prev_filter: StatusFilter,
+        new_filter: StatusFilter,
+    },
+}
+
+/// Maps a `ConversationStatus` to its `StatusFilter` bucket using the same
+/// rules as `AgentRunDisplayStatus::from_conversation_status` followed by
+/// `status_filter()`. Kept in this module so the mapping doesn't have to
+/// allocate a temporary `AgentRunDisplayStatus` per emission.
+pub(crate) fn conversation_status_filter(status: &ConversationStatus) -> StatusFilter {
+    match status {
+        ConversationStatus::InProgress => StatusFilter::Working,
+        ConversationStatus::Success => StatusFilter::Done,
+        ConversationStatus::Error
+        | ConversationStatus::Cancelled
+        | ConversationStatus::Blocked { .. } => StatusFilter::Failed,
+    }
 }
 
 impl Entity for AgentConversationsModel {
@@ -1421,9 +1457,33 @@ impl AgentConversationsModel {
                 self.sync_conversations(ctx);
             }
 
-            // Status changes - just trigger re-render since status is looked up at render time
-            BlocklistAIHistoryEvent::UpdatedConversationStatus { .. } => {
-                ctx.emit(AgentConversationsModelEvent::ConversationUpdated);
+            // Status changes - just trigger re-render since status is looked up at render time.
+            // The typed `kind` lets subscribers like AgentManagementView decide whether they
+            // need a full rebuild, a targeted card update, or no card work at all.
+            BlocklistAIHistoryEvent::UpdatedConversationStatus {
+                conversation_id,
+                is_restored,
+                prev_status,
+                new_status,
+                ..
+            } => {
+                let kind = if *is_restored {
+                    ConversationUpdateKind::Restored
+                } else {
+                    let new_filter = conversation_status_filter(new_status);
+                    let prev_filter = prev_status
+                        .as_ref()
+                        .map(conversation_status_filter)
+                        .unwrap_or(new_filter);
+                    ConversationUpdateKind::StatusSet {
+                        prev_filter,
+                        new_filter,
+                    }
+                };
+                ctx.emit(AgentConversationsModelEvent::ConversationUpdated {
+                    conversation_id: *conversation_id,
+                    kind,
+                });
             }
 
             // Artifact changes - sync live artifacts into the cached task and notify.
